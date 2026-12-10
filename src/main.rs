@@ -1,6 +1,6 @@
 mod onboarding;
 
-use std::{collections::HashMap, env::args};
+use std::{collections::HashMap, env::args, io::ErrorKind, thread, time::Duration};
 
 use evdev::{
     AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode,
@@ -152,6 +152,7 @@ fn main() {
     println!("\n[SUCCESS] Virtual Devices Created!");
 
     touchpad.grab().unwrap();
+    let _ = touchpad.set_nonblocking(true);
     println!("[INFO] Touchpad grabbed. Press Ctrl+C to stop.");
 
     // Track multitouch state
@@ -164,150 +165,198 @@ fn main() {
     let mut last_x: Option<i32> = None;
     // let mut old_now = chrono::Local::now();
 
+    let mut last_event= chrono::Local::now();
+
     let mut x_position = None;
     let mut y_position = None;
+
+    let mut should_sleep = false;
+    let mut offset = 1;
+
+
     loop {
-        let events = touchpad.fetch_events().unwrap().collect::<Vec<_>>();
-        // println!("Batch size: {:?}", events.len());
-        for event in events {
-            match event.event_type() {
-                EventType::ABSOLUTE => {
-                    let code = AbsoluteAxisCode(event.code());
-                    match code {
-                        AbsoluteAxisCode::ABS_MT_SLOT => {
-                            current_slot = event.value();
-                        }
-                        AbsoluteAxisCode::ABS_MT_TRACKING_ID => {
-                            match event.value() {
-                                -1 => {
-                                    // Finger lifted
-                                    finger_count -= 1;
-                                    if active_slot == Some(current_slot) {
-                                        active_slot = None;
-                                    }
-                                    if finger_count <= 0 {
-                                        if finger_count < 0 {
-                                            dbg!(finger_count);
-                                        }
-                                        finger_count = 0;
-                                        last_x = None;
-                                        last_y = None;
-                                    }
-                                }
-                                _ => {
-                                    // New finger
-                                    finger_count += 1;
-                                    if active_slot.is_none() {
-                                        active_slot = Some(current_slot);
-                                    }
-                                }
-                            }
-                        }
-                        // Single finger - move tablet
-                        AbsoluteAxisCode::ABS_X | AbsoluteAxisCode::ABS_MT_POSITION_X
-                            if active_slot == Some(current_slot)
-                                && (finger_count < 2 || !mt_scroll_enabled) =>
-                        {
-                            x_position = Some(event.value());
-                        }
-                        // Y axis movement
-                        AbsoluteAxisCode::ABS_Y | AbsoluteAxisCode::ABS_MT_POSITION_Y
-                            if active_slot == Some(current_slot)
-                                && (finger_count < 2 || !mt_scroll_enabled) =>
-                        {
-                            y_position = Some(event.value());
-                        }
-                        // Two-finger scroll
-                        AbsoluteAxisCode::ABS_MT_POSITION_X
-                        | AbsoluteAxisCode::ABS_MT_POSITION_Y
-                            if active_slot == Some(current_slot)
-                                && finger_count >= 2
-                                && mt_scroll_enabled =>
-                        {
-                            let (last, rel_code, mult) = match code {
-                                AbsoluteAxisCode::ABS_MT_POSITION_X => {
-                                    (last_x, RelativeAxisCode::REL_HWHEEL_HI_RES, 1)
-                                }
-                                AbsoluteAxisCode::ABS_MT_POSITION_Y => {
-                                    (last_y, RelativeAxisCode::REL_WHEEL_HI_RES, -1)
-                                }
-                                _ => unreachable!(),
-                            };
-                            if let Some(l) = last {
-                                let delta = ((event.value() - l) as f32 * scroll_factor) as i32;
-                                if delta != 0 {
-                                    virtual_mouse
-                                        .emit(&[InputEvent::new(
-                                            EventType::RELATIVE.0,
-                                            rel_code.0,
-                                            delta * mult,
-                                        )])
-                                        .unwrap();
-                                }
-                            }
+        match touchpad.fetch_events() {
+            Ok (fetch_events_synced) => {
+                last_event = chrono::Local::now();
+
+                let events = fetch_events_synced.collect::<Vec<_>>();
+                // println!("Batch size: {:?}", events.len());
+                for event in events {
+                    match event.event_type() {
+                        EventType::ABSOLUTE => {
+                            let code = AbsoluteAxisCode(event.code());
                             match code {
-                                AbsoluteAxisCode::ABS_MT_POSITION_X => {
-                                    last_x = Some(event.value());
+                                AbsoluteAxisCode::ABS_MT_SLOT => {
+                                    current_slot = event.value();
                                 }
-                                AbsoluteAxisCode::ABS_MT_POSITION_Y => {
-                                    last_y = Some(event.value());
+                                AbsoluteAxisCode::ABS_MT_TRACKING_ID => {
+                                    match event.value() {
+                                        -1 => {
+                                            // Finger lifted
+                                            finger_count -= 1;
+                                            if active_slot == Some(current_slot) {
+                                                active_slot = None;
+                                            }
+                                            if finger_count <= 0 {
+                                                if finger_count < 0 {
+                                                    dbg!(finger_count);
+                                                }
+                                                finger_count = 0;
+                                                last_x = None;
+                                                last_y = None;
+                                            }
+                                        }
+                                        _ => {
+                                            // New finger
+                                            finger_count += 1;
+                                            if active_slot.is_none() {
+                                                active_slot = Some(current_slot);
+                                            }
+                                        }
+                                    }
+                                }
+                                // Single finger - move tablet
+                                AbsoluteAxisCode::ABS_X | AbsoluteAxisCode::ABS_MT_POSITION_X
+                                    if active_slot == Some(current_slot)
+                                        && (finger_count < 2 || !mt_scroll_enabled) =>
+                                {
+                                    x_position = Some(event.value());
+                                }
+                                // Y axis movement
+                                AbsoluteAxisCode::ABS_Y | AbsoluteAxisCode::ABS_MT_POSITION_Y
+                                    if active_slot == Some(current_slot)
+                                        && (finger_count < 2 || !mt_scroll_enabled) =>
+                                {
+                                    y_position = Some(event.value());
+                                }
+                                // Two-finger scroll
+                                AbsoluteAxisCode::ABS_MT_POSITION_X
+                                | AbsoluteAxisCode::ABS_MT_POSITION_Y
+                                    if active_slot == Some(current_slot)
+                                        && finger_count >= 2
+                                        && mt_scroll_enabled =>
+                                {
+                                    let (last, rel_code, mult) = match code {
+                                        AbsoluteAxisCode::ABS_MT_POSITION_X => {
+                                            (last_x, RelativeAxisCode::REL_HWHEEL_HI_RES, 1)
+                                        }
+                                        AbsoluteAxisCode::ABS_MT_POSITION_Y => {
+                                            (last_y, RelativeAxisCode::REL_WHEEL_HI_RES, -1)
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    if let Some(l) = last {
+                                        let delta = ((event.value() - l) as f32 * scroll_factor) as i32;
+                                        if delta != 0 {
+                                            virtual_mouse
+                                                .emit(&[InputEvent::new(
+                                                    EventType::RELATIVE.0,
+                                                    rel_code.0,
+                                                    delta * mult,
+                                                )])
+                                                .unwrap();
+                                        }
+                                    }
+                                    match code {
+                                        AbsoluteAxisCode::ABS_MT_POSITION_X => {
+                                            last_x = Some(event.value());
+                                        }
+                                        AbsoluteAxisCode::ABS_MT_POSITION_Y => {
+                                            last_y = Some(event.value());
+                                        }
+                                        _ => {}
+                                    }
                                 }
                                 _ => {}
+                            }
+                        }
+                        EventType::KEY => {
+                            let code = KeyCode(event.code());
+                            if let Some(action) = input_map.get(&code) {
+                                match action {
+                                    Action::Key(action) => {
+                                        virtual_tablet
+                                            .emit(&[InputEvent::new(
+                                                EventType::KEY.0,
+                                                action.code(),
+                                                event.value(),
+                                            )])
+                                            .unwrap();
+                                        let pressure = if event.value() == 1 { 2048 } else { 0 };
+                                        virtual_tablet
+                                            .emit(&[InputEvent::new(
+                                                EventType::ABSOLUTE.0,
+                                                AbsoluteAxisCode::ABS_PRESSURE.0,
+                                                pressure,
+                                            )])
+                                            .unwrap();
+                                    }
+                                    Action::Scroll => todo!("Scrolling with a button"),
+                                    Action::Ignore => {}
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                EventType::KEY => {
-                    let code = KeyCode(event.code());
-                    if let Some(action) = input_map.get(&code) {
-                        match action {
-                            Action::Key(action) => {
-                                virtual_tablet
-                                    .emit(&[InputEvent::new(
-                                        EventType::KEY.0,
-                                        action.code(),
-                                        event.value(),
-                                    )])
-                                    .unwrap();
-                                let pressure = if event.value() == 1 { 2048 } else { 0 };
-                                virtual_tablet
-                                    .emit(&[InputEvent::new(
-                                        EventType::ABSOLUTE.0,
-                                        AbsoluteAxisCode::ABS_PRESSURE.0,
-                                        pressure,
-                                    )])
-                                    .unwrap();
-                            }
-                            Action::Scroll => todo!("Scrolling with a button"),
-                            Action::Ignore => {}
-                        }
-                    }
+
+            }
+
+            // No new movements
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let now = chrono::Local::now();
+                let delta_time = now.signed_duration_since(last_event);
+
+                if delta_time > chrono::Duration::milliseconds(10) {
+                    last_event = now;
+                } else {
+                    should_sleep = true;
                 }
-                _ => {}
+            }
+
+            Err(e) => {
+                eprintln!("Error: {e}");
             }
         }
 
+        if should_sleep {
+            // println!("slept");
+            thread::sleep(Duration::from_millis(1));
+            should_sleep = false;
+            continue;
+        }
+
         if let (Some(x_position_value), Some(y_position_value)) = (x_position, y_position) {
-            // println!("x: {x_position_value}, y: {y_position_value}");
-            virtual_tablet
-                .emit(&[InputEvent::new(
+
+            let movements = [
+                InputEvent::new(
+                    EventType::ABSOLUTE.0,
+                    AbsoluteAxisCode::ABS_X.0,
+                    x_position_value + offset,
+                ), 
+                InputEvent::new(
+                    EventType::ABSOLUTE.0,
+                    AbsoluteAxisCode::ABS_Y.0,
+                    y_position_value + offset,
+                ),
+                InputEvent::new(
                     EventType::ABSOLUTE.0,
                     AbsoluteAxisCode::ABS_X.0,
                     x_position_value,
-                )])
-                .unwrap();
-
-            virtual_tablet
-                .emit(&[InputEvent::new(
+                ), 
+                InputEvent::new(
                     EventType::ABSOLUTE.0,
                     AbsoluteAxisCode::ABS_Y.0,
                     y_position_value,
-                )])
+                )
+            ];
+
+            // println!("x: {x_position_value}, y: {y_position_value}");
+            virtual_tablet
+                .emit(&movements)
                 .unwrap();
-            x_position = None;
-            y_position = None;
         }
+
         // Synchronize after each event batch
         virtual_tablet
             .emit(&[InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0)])
@@ -319,5 +368,11 @@ fn main() {
         // let delta_time = now.signed_duration_since(old_now);
         // old_now = now;
         // dbg!(delta_time);
+
+        if offset == 1 {
+            offset = -1;
+        } else {
+            offset = 1;
+        }
     }
 }
